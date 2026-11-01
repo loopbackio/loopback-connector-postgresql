@@ -983,6 +983,384 @@ describe('postgresql connector', function() {
       done();
     });
   });
+
+  context('handle inq operator', function() {
+    let ItemWithJsonb, ItemWithArray, ParentDoc, ChildRef;
+
+    before(function(done) {
+      db = global.getDataSource();
+
+      ItemWithJsonb = db.define('ItemWithJsonb', {
+        name: {type: String},
+        tags: {type: [String], postgresql: {dataType: 'JSONB'}},
+        jsonTags: {type: [String], postgresql: {dataType: 'JSON'}},
+        numericTags: {type: [Number], postgresql: {dataType: 'JSONB'}},
+        booleanTags: {type: [Boolean], postgresql: {dataType: 'JSONB'}},
+        objectTags: {type: [Object], postgresql: {dataType: 'JSONB'}},
+        meta: {type: Object, postgresql: {dataType: 'JSONB'}},
+      });
+
+      ItemWithArray = db.define('ItemWithArray', {
+        name: {type: String},
+        nums: {type: [Number], postgresql: {dataType: 'INTEGER[]'}},
+        codes: {type: [String], postgresql: {dataType: 'TEXT[]'}},
+        flags: {type: [Boolean], postgresql: {dataType: 'BOOLEAN[]'}},
+        discoverednums: {type: [Number], postgresql: {dataType: 'INTEGER[]'}},
+      });
+
+      ParentDoc = db.define('ParentDoc', {
+        id: {type: Number, id: true},
+        childIds: {type: [String], postgresql: {dataType: 'varchar[]'}},
+      });
+
+      ChildRef = db.define('ChildRef', {
+        id: {type: String, id: true},
+        label: {type: String},
+      });
+
+      ParentDoc.referencesMany(ChildRef, {
+        as: 'children',
+        foreignKey: 'childIds',
+      });
+
+      db.automigrate(
+        ['ItemWithJsonb', 'ItemWithArray', 'ParentDoc', 'ChildRef'],
+        function(err) {
+          if (err) return done(err);
+
+          const schema = db.connector.schema('ItemWithJsonb');
+          const tables = [
+            db.connector.table('ItemWithJsonb'),
+            db.connector.table('ItemWithArray'),
+          ];
+          db.connector.execute(
+            'SELECT table_name, column_name, udt_name ' +
+              'FROM information_schema.columns ' +
+              'WHERE table_schema = $1 AND table_name = ANY($2::text[])',
+            [schema, tables],
+            function(schemaErr, columns) {
+              if (schemaErr) return done(schemaErr);
+              const actualTypes = {};
+              columns.forEach((column) => {
+                actualTypes[`${column.table_name}.${column.column_name}`] =
+                  column.udt_name;
+              });
+              actualTypes['itemwithjsonb.numerictags'].should.equal('jsonb');
+              actualTypes['itemwitharray.nums'].should.equal('_int4');
+              done();
+            },
+          );
+        },
+      );
+    });
+
+    function cleanup(done) {
+      async.parallel(
+        [
+          cb => ItemWithJsonb.destroyAll(cb),
+          cb => ItemWithArray.destroyAll(cb),
+          cb => ParentDoc.destroyAll(cb),
+          cb => ChildRef.destroyAll(cb),
+        ],
+        done,
+      );
+    }
+
+    beforeEach(cleanup);
+    after(cleanup);
+
+    it('preserves scalar inq and builds type-aware SQL for collection properties', function() {
+      db.connector
+        .buildWhere('ItemWithJsonb', {name: {inq: ['j1', 'j2']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "name" IN (?,?)',
+          params: ['j1', 'j2'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {tags: {inq: ['bar', 'foo']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE ("tags" @> CAST(? AS JSONB) OR "tags" @> CAST(? AS JSONB))',
+          params: ['["bar"]', '["foo"]'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {jsonTags: {inq: ['bar', 'foo']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE ("jsontags"::jsonb @> CAST(? AS JSONB) OR ' +
+            '"jsontags"::jsonb @> CAST(? AS JSONB))',
+          params: ['["bar"]', '["foo"]'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {numericTags: {inq: [1, 2]}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE ("numerictags" @> CAST(? AS JSONB) OR ' +
+            '"numerictags" @> CAST(? AS JSONB))',
+          params: ['[1]', '[2]'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {booleanTags: {inq: [true]}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE ("booleantags" @> CAST(? AS JSONB))',
+          params: ['[true]'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {objectTags: {inq: [{code: 'x'}]}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE ("objecttags" @> CAST(? AS JSONB))',
+          params: ['[{"code":"x"}]'],
+        });
+
+      // JSON objects are matched as whole values, not treated like JSON arrays.
+      db.connector
+        .buildWhere('ItemWithJsonb', {
+          meta: {inq: [{env: 'prod'}, {env: 'dev'}]},
+        })
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "meta"::jsonb IN (CAST(? AS JSONB),CAST(? AS JSONB))',
+          params: ['{"env":"prod"}', '{"env":"dev"}'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithArray', {nums: {inq: [1, 2]}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "nums" && array[?,?]::INTEGER[]',
+          params: [1, 2],
+        });
+
+      db.connector
+        .buildWhere('ItemWithArray', {codes: {inq: ['100', '200']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "codes" && array[?,?]::TEXT[]',
+          params: ['100', '200'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithArray', {codes: {inq: ['["100","abc"]']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "codes" && array[?]::TEXT[]',
+          params: ['["100","abc"]'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithArray', {flags: {inq: [true]}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "flags" && array[?]::BOOLEAN[]',
+          params: [true],
+        });
+
+      // 'ARRAY' metadata shouldn't turn into ::ARRAY in the query.
+      const propPg = ItemWithArray.definition.properties.discoverednums.postgresql;
+      const prevDataType = propPg.dataType;
+      propPg.dataType = 'ARRAY';
+      try {
+        db.connector
+          .buildWhere('ItemWithArray', {discoverednums: {inq: [10]}})
+          .toJSON()
+          .should.eql({
+            sql: 'WHERE "discoverednums" && array[?]::INTEGER[]',
+            params: [10],
+          });
+      } finally {
+        propPg.dataType = prevDataType;
+      }
+
+      db.connector
+        .buildWhere('ItemWithArray', {codes: {inq: []}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE 1 = 0',
+          params: [],
+        });
+
+      db.connector
+        .buildExpression(
+          '"codes"',
+          'containsAnyOf',
+          [],
+          ItemWithArray.definition.properties.codes,
+        )
+        .toJSON()
+        .should.eql({
+          sql: '1 = 0',
+          params: [],
+        });
+
+      const insert = db.connector.buildInsert('ItemWithArray', {
+        nums: [1, 3],
+        codes: ['100', 'abc'],
+        flags: [true],
+      }, {});
+      insert.params.should.eql([[1, 3], ['100', 'abc'], [true]]);
+      db.connector.columnDataType('ItemWithArray', 'nums').should.equal('INTEGER[]');
+      db.connector.columnDataType('ItemWithArray', 'codes').should.equal('TEXT[]');
+      db.connector.columnDataType('ItemWithArray', 'flags').should.equal('BOOLEAN[]');
+      db.connector.toColumnValue(
+        ItemWithArray.definition.properties.nums,
+        '[1,3]',
+      ).should.eql([1, 3]);
+      db.connector.toColumnValue(
+        ItemWithArray.definition.properties.nums,
+        '[1,3]',
+        true,
+      ).should.equal('[1,3]');
+      db.connector.toColumnValue(
+        ItemWithArray.definition.properties.codes,
+        '["100","abc"]',
+      ).should.eql(['100', 'abc']);
+      db.connector.buildInsert('ItemWithArray', {nums: '[1,3]'}, {})
+        .params.should.eql([[1, 3]]);
+
+      const jsonInsert = db.connector.buildInsert('ItemWithJsonb', {
+        tags: ['foo'],
+        jsonTags: ['bar'],
+        numericTags: [1, 3],
+      }, {});
+      jsonInsert.params.should.eql(['["foo"]', '["bar"]', '[1,3]']);
+    });
+
+    it('finds any matching element in JSON, JSONB, and native array columns', function(done) {
+      async.series(
+        [
+          cb => ItemWithJsonb.create({
+            name: 'j1', tags: ['foo'], jsonTags: ['foo'], numericTags: [1, 3],
+            booleanTags: [true], objectTags: [{code: 'x'}], meta: {env: 'prod'},
+          }, cb),
+          cb => ItemWithJsonb.create({
+            name: 'j2', tags: ['bar'], jsonTags: ['bar'], numericTags: [2],
+            booleanTags: [false], objectTags: [{code: 'y'}], meta: {env: 'dev'},
+          }, cb),
+          cb => ItemWithJsonb.create({
+            name: 'j3', tags: ['other'], jsonTags: ['other'], numericTags: [4],
+            booleanTags: [false], objectTags: [{code: 'z'}], meta: {env: 'stage'},
+          }, cb),
+          cb => ItemWithArray.create({
+            name: 'a1',
+            nums: [1, 3],
+            codes: ['100', 'abc', '["100","abc"]'],
+            flags: [true],
+          }, cb),
+          cb => ItemWithArray.create({
+            name: 'a2',
+            nums: [2],
+            codes: ['200'],
+            flags: [false],
+          }, cb),
+        ],
+        function(err) {
+          if (err) return done(err);
+
+          async.parallel(
+            [
+              cb => ItemWithJsonb.find({
+                where: {name: {inq: ['j1', 'j2']}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {tags: {inq: ['bar', 'foo']}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {jsonTags: {inq: ['bar', 'foo']}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {numericTags: {inq: [1, 2]}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {booleanTags: {inq: [true]}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {objectTags: {inq: [{code: 'x'}, {code: 'z'}]}},
+                order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {meta: {inq: [{env: 'prod'}, {env: 'dev'}]}},
+                order: 'id ASC',
+              }, cb),
+              cb => ItemWithArray.find({
+                where: {nums: {inq: [1, 2]}}, order: 'id ASC',
+              }, cb),
+              // Keep numeric-looking strings as strings instead of coercing to numbers.
+              cb => ItemWithArray.find({
+                where: {codes: {inq: ['100', '200']}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithArray.find({
+                where: {codes: {inq: ['["100","abc"]']}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithArray.find({
+                where: {flags: {inq: [true]}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithArray.find({where: {codes: {inq: []}}}, cb),
+            ],
+            function(findErr, results) {
+              if (findErr) return done(findErr);
+              const [byName, byTags, byJsonTags, byNumericTags, byBooleanTags,
+                byObjectTags, byMeta, byNums, byCodes, byJsonLookingCode, byFlags,
+                emptyRes] = results;
+
+              byName.map(r => r.name).should.eql(['j1', 'j2']);
+              byTags.map(r => r.name).should.eql(['j1', 'j2']);
+              byJsonTags.map(r => r.name).should.eql(['j1', 'j2']);
+              byNumericTags.map(r => r.name).should.eql(['j1', 'j2']);
+              byBooleanTags.map(r => r.name).should.eql(['j1']);
+              byObjectTags.map(r => r.name).should.eql(['j1', 'j3']);
+              byMeta.map(r => r.name).should.eql(['j1', 'j2']);
+              byNums.map(r => r.name).should.eql(['a1', 'a2']);
+              byCodes.map(r => r.name).should.eql(['a1', 'a2']);
+              byJsonLookingCode.map(r => r.name).should.eql(['a1']);
+              byFlags.map(r => r.name).should.eql(['a1']);
+              emptyRes.should.eql([]);
+              done();
+            },
+          );
+        },
+      );
+    });
+
+    it('works with referencesMany using array keys', function(done) {
+      async.series(
+        [
+          cb => ChildRef.create({id: '10', label: 'first'}, cb),
+          cb => ChildRef.create({id: '20', label: 'second'}, cb),
+          cb => ChildRef.create({id: '30', label: 'third'}, cb),
+          cb => ParentDoc.create({id: 1, childIds: ['10', '30']}, cb),
+          cb => ParentDoc.create({id: 2, childIds: []}, cb),
+        ],
+        function(err) {
+          if (err) return done(err);
+
+          ParentDoc.findById(1, function(pErr, parent) {
+            if (pErr) return done(pErr);
+            parent.children({order: 'id ASC'}, function(cErr, rows) {
+              if (cErr) return done(cErr);
+              rows.map(r => r.label).should.eql(['first', 'third']);
+
+              ParentDoc.findById(2, function(p2Err, emptyParent) {
+                if (p2Err) return done(p2Err);
+                emptyParent.children(function(c2Err, emptyRows) {
+                  if (c2Err) return done(c2Err);
+                  emptyRows.should.eql([]);
+                  done();
+                });
+              });
+            });
+          });
+        },
+      );
+    });
+  });
 });
 
 describe('Serial properties', function() {
