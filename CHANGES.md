@@ -1,4 +1,14 @@
-2026-11-13, Version 9.0.5
+2026-12-14, Version 9.0.6
+=========================
+
+ * chore(deps): update dependency loopback-connector to v8.0.6 (renovate[bot])
+
+ * chore(deps): update dependency loopback-datasource-juggler to v7.0.6 (renovate[bot])
+
+ * chore(deps): lock file maintenance (renovate[bot])
+
+
+2026-11-12, Version 9.0.5
 =========================
 
  * chore(deps): update dependency node to v26 (renovate[bot])
