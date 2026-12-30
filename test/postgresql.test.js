@@ -629,7 +629,7 @@ describe('postgresql connector', function() {
     function deleteTestFixtures(done) {
       Post.destroyAll(function(err) {
         should.not.exist(err);
-        if (PostWithDate) PostWithDate.destroyAll(done);
+        if (PostWithDate) return PostWithDate.destroyAll(done);
         done();
       });
     }
@@ -885,6 +885,32 @@ describe('postgresql connector', function() {
       });
     });
 
+    it('preserves scalar IN SQL for nested JSON properties', function() {
+      db.connector
+        .buildWhere('Customer', {'address.city': {inq: ['Hill Valley', 'Springfield']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "address"->>\'city\' IN (?,?)',
+          params: ['Hill Valley', 'Springfield'],
+        });
+
+      db.connector
+        .buildWhere('Customer', {'address.street.number': {inq: [42, 56]}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "address"->\'street\'->>\'number\' IN (?,?)',
+          params: [42, 56],
+        });
+
+      db.connector
+        .buildWhere('Customer', {'address.city': {nin: ['Hill Valley']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "address"->>\'city\' NOT IN (?)',
+          params: ['Hill Valley'],
+        });
+    });
+
     it('queries multiple levels of nesting', function(done) {
       Customer.find({
         where: {
@@ -894,6 +920,27 @@ describe('postgresql connector', function() {
         if (err) return done(err);
         results.length.should.eql(1);
         results[0].address.city.should.eql('Hill Valley');
+        done();
+      });
+    });
+
+    it('queries nested JSON values with inq', function(done) {
+      Customer.find({
+        where: {'address.city': {inq: ['Hill Valley', 'Springfield']}},
+      }, function(err, results) {
+        if (err) return done(err);
+        results.length.should.eql(2);
+        done();
+      });
+    });
+
+    it('queries nested JSON values with nin', function(done) {
+      Customer.find({
+        where: {'address.city': {nin: ['Hill Valley']}},
+      }, function(err, results) {
+        if (err) return done(err);
+        results.length.should.eql(1);
+        results[0].address.city.should.eql('Springfield');
         done();
       });
     });
@@ -984,7 +1031,7 @@ describe('postgresql connector', function() {
     });
   });
 
-  context('handle inq operator', function() {
+  context('handle inq and nin operators', function() {
     let ItemWithJsonb, ItemWithArray, ParentDoc, ChildRef;
 
     before(function(done) {
@@ -994,6 +1041,7 @@ describe('postgresql connector', function() {
         name: {type: String},
         tags: {type: [String], postgresql: {dataType: 'JSONB'}},
         jsonTags: {type: [String], postgresql: {dataType: 'JSON'}},
+        legacyTags: {type: [String], postgresql: {dataType: 'TEXT'}},
         numericTags: {type: [Number], postgresql: {dataType: 'JSONB'}},
         booleanTags: {type: [Boolean], postgresql: {dataType: 'JSONB'}},
         objectTags: {type: [Object], postgresql: {dataType: 'JSONB'}},
@@ -1006,6 +1054,12 @@ describe('postgresql connector', function() {
         codes: {type: [String], postgresql: {dataType: 'TEXT[]'}},
         flags: {type: [Boolean], postgresql: {dataType: 'BOOLEAN[]'}},
         discoverednums: {type: [Number], postgresql: {dataType: 'INTEGER[]'}},
+        inferredNums: {type: [Number]},
+        bigNums: {type: [Number], postgresql: {dataType: 'BIGINT[]'}},
+        decimalNums: {type: [Number], postgresql: {dataType: 'NUMERIC[]'}},
+        uuids: {type: [String], postgresql: {dataType: 'UUID[]'}},
+        varcharCodes: {type: [String], postgresql: {dataType: 'VARCHAR[]'}},
+        concreteNums: {type: [Number], postgresql: {dataType: 'NUMERIC'}},
       });
 
       ParentDoc = db.define('ParentDoc', {
@@ -1022,6 +1076,8 @@ describe('postgresql connector', function() {
         as: 'children',
         foreignKey: 'childIds',
       });
+      // referencesMany normalizes the FK property; restore its actual SQL type.
+      ParentDoc.definition.properties.childIds.postgresql = {dataType: 'varchar[]'};
 
       db.automigrate(
         ['ItemWithJsonb', 'ItemWithArray', 'ParentDoc', 'ChildRef'],
@@ -1032,6 +1088,7 @@ describe('postgresql connector', function() {
           const tables = [
             db.connector.table('ItemWithJsonb'),
             db.connector.table('ItemWithArray'),
+            db.connector.table('ParentDoc'),
           ];
           db.connector.execute(
             'SELECT table_name, column_name, udt_name ' +
@@ -1047,6 +1104,11 @@ describe('postgresql connector', function() {
               });
               actualTypes['itemwithjsonb.numerictags'].should.equal('jsonb');
               actualTypes['itemwitharray.nums'].should.equal('_int4');
+              actualTypes['itemwitharray.bignums'].should.equal('_int8');
+              actualTypes['itemwitharray.decimalnums'].should.equal('_numeric');
+              actualTypes['itemwitharray.uuids'].should.equal('_uuid');
+              actualTypes['itemwitharray.varcharcodes'].should.equal('_varchar');
+              actualTypes['parentdoc.childids'].should.equal('_varchar');
               done();
             },
           );
@@ -1082,42 +1144,54 @@ describe('postgresql connector', function() {
         .buildWhere('ItemWithJsonb', {tags: {inq: ['bar', 'foo']}})
         .toJSON()
         .should.eql({
-          sql: 'WHERE ("tags" @> CAST(? AS JSONB) OR "tags" @> CAST(? AS JSONB))',
-          params: ['["bar"]', '["foo"]'],
+          sql: 'WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN ' +
+            'jsonb_typeof("tags") = \'array\' THEN "tags" ELSE \'[]\'::jsonb END) ' +
+            'AS _lb_array(value) WHERE _lb_array.value IN (CAST(? AS JSONB),CAST(? AS JSONB)))',
+          params: ['"bar"', '"foo"'],
         });
 
       db.connector
         .buildWhere('ItemWithJsonb', {jsonTags: {inq: ['bar', 'foo']}})
         .toJSON()
         .should.eql({
-          sql: 'WHERE ("jsontags"::jsonb @> CAST(? AS JSONB) OR ' +
-            '"jsontags"::jsonb @> CAST(? AS JSONB))',
-          params: ['["bar"]', '["foo"]'],
+          sql: 'WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN ' +
+            'jsonb_typeof("jsontags"::jsonb) = \'array\' THEN "jsontags"::jsonb ' +
+            'ELSE \'[]\'::jsonb END) AS _lb_array(value) WHERE ' +
+            '_lb_array.value IN (CAST(? AS JSONB),CAST(? AS JSONB)))',
+          params: ['"bar"', '"foo"'],
         });
 
       db.connector
         .buildWhere('ItemWithJsonb', {numericTags: {inq: [1, 2]}})
         .toJSON()
         .should.eql({
-          sql: 'WHERE ("numerictags" @> CAST(? AS JSONB) OR ' +
-            '"numerictags" @> CAST(? AS JSONB))',
-          params: ['[1]', '[2]'],
+          sql: 'WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN ' +
+            'jsonb_typeof("numerictags") = \'array\' THEN "numerictags" ' +
+            'ELSE \'[]\'::jsonb END) AS _lb_array(value) WHERE ' +
+            '_lb_array.value IN (CAST(? AS JSONB),CAST(? AS JSONB)))',
+          params: ['1', '2'],
         });
 
       db.connector
         .buildWhere('ItemWithJsonb', {booleanTags: {inq: [true]}})
         .toJSON()
         .should.eql({
-          sql: 'WHERE ("booleantags" @> CAST(? AS JSONB))',
-          params: ['[true]'],
+          sql: 'WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN ' +
+            'jsonb_typeof("booleantags") = \'array\' THEN "booleantags" ' +
+            'ELSE \'[]\'::jsonb END) AS _lb_array(value) WHERE ' +
+            '_lb_array.value IN (CAST(? AS JSONB)))',
+          params: ['true'],
         });
 
       db.connector
         .buildWhere('ItemWithJsonb', {objectTags: {inq: [{code: 'x'}]}})
         .toJSON()
         .should.eql({
-          sql: 'WHERE ("objecttags" @> CAST(? AS JSONB))',
-          params: ['[{"code":"x"}]'],
+          sql: 'WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN ' +
+            'jsonb_typeof("objecttags") = \'array\' THEN "objecttags" ' +
+            'ELSE \'[]\'::jsonb END) AS _lb_array(value) WHERE ' +
+            '_lb_array.value IN (CAST(? AS JSONB)))',
+          params: ['{"code":"x"}'],
         });
 
       // JSON objects are matched as whole values, not treated like JSON arrays.
@@ -1129,6 +1203,16 @@ describe('postgresql connector', function() {
         .should.eql({
           sql: 'WHERE "meta"::jsonb IN (CAST(? AS JSONB),CAST(? AS JSONB))',
           params: ['{"env":"prod"}', '{"env":"dev"}'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {
+          meta: {nin: [{env: 'prod'}]},
+        })
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "meta"::jsonb NOT IN (CAST(? AS JSONB))',
+          params: ['{"env":"prod"}'],
         });
 
       db.connector
@@ -1163,21 +1247,114 @@ describe('postgresql connector', function() {
           params: [true],
         });
 
-      // 'ARRAY' metadata shouldn't turn into ::ARRAY in the query.
+      // A generic ARRAY declaration does not identify the element type.
       const propPg = ItemWithArray.definition.properties.discoverednums.postgresql;
       const prevDataType = propPg.dataType;
       propPg.dataType = 'ARRAY';
       try {
-        db.connector
-          .buildWhere('ItemWithArray', {discoverednums: {inq: [10]}})
-          .toJSON()
-          .should.eql({
-            sql: 'WHERE "discoverednums" && array[?]::INTEGER[]',
-            params: [10],
-          });
+        let resolutionError;
+        try {
+          db.connector.buildWhere('ItemWithArray', {discoverednums: {inq: [10]}});
+        } catch (err) {
+          resolutionError = err;
+        }
+        should.exist(resolutionError);
+        resolutionError.message.should.containEql('concrete PostgreSQL array type');
       } finally {
         propPg.dataType = prevDataType;
       }
+
+      db.connector
+        .buildExpression(
+          '"inferrednums"',
+          'containsAnyOf',
+          [10],
+          ItemWithArray.definition.properties.inferredNums,
+        )
+        .toJSON()
+        .should.eql({
+          sql: '"inferrednums" && array[?]::INTEGER[]',
+          params: [10],
+        });
+
+      propPg.dataType = 'VARCHAR []';
+      try {
+        db.connector
+          .buildWhere('ItemWithArray', {discoverednums: {inq: ['a']}})
+          .sql.should.containEql('::VARCHAR[]');
+      } finally {
+        propPg.dataType = prevDataType;
+      }
+
+      db.connector
+        .buildWhere('ItemWithArray', {concreteNums: {inq: [1.5]}})
+        .sql.should.containEql('::NUMERIC[]');
+
+      db.connector
+        .buildWhere('ItemWithArray', {bigNums: {inq: [1, 2]}})
+        .sql.should.containEql('::BIGINT[]');
+      db.connector
+        .buildWhere('ItemWithArray', {decimalNums: {inq: [1.5]}})
+        .sql.should.containEql('::NUMERIC[]');
+      db.connector
+        .buildWhere('ItemWithArray', {uuids: {inq: ['00000000-0000-0000-0000-000000000001']}})
+        .sql.should.containEql('::UUID[]');
+      db.connector
+        .buildWhere('ItemWithArray', {varcharCodes: {inq: ['x']}})
+        .sql.should.containEql('::VARCHAR[]');
+
+      db.connector
+        .buildWhere('ItemWithArray', {nums: {nin: [1, 2]}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE NOT COALESCE(("nums" && array[?,?]::INTEGER[]), FALSE)',
+          params: [1, 2],
+        });
+      db.connector.buildWhere('ItemWithArray', {nums: {nin: []}})
+        .sql.should.equal('');
+      db.connector.buildWhere('ItemWithArray', {nums: {inq: [null]}})
+        .sql.should.equal('WHERE 1 = 0');
+      db.connector.buildWhere('ItemWithArray', {nums: {nin: [null]}})
+        .sql.should.equal('WHERE 1 = 1');
+      db.connector.buildWhere('ItemWithJsonb', {tags: {inq: []}})
+        .sql.should.equal('WHERE 1 = 0');
+      db.connector.buildWhere('ItemWithJsonb', {tags: {nin: []}})
+        .sql.should.equal('');
+      db.connector.buildWhere('ItemWithJsonb', {tags: {inq: [null]}})
+        .sql.should.equal('WHERE 1 = 0');
+      db.connector.buildWhere('ItemWithJsonb', {tags: {nin: [null]}})
+        .sql.should.equal('WHERE 1 = 1');
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {
+          legacyTags: {inq: ['["foo"]', '["bar"]']},
+        })
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "legacytags" IN (?,?)',
+          params: ['["foo"]', '["bar"]'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {
+          legacyTags: {nin: ['["foo"]']},
+        })
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "legacytags" NOT IN (?)',
+          params: ['["foo"]'],
+        });
+
+      db.connector
+        .buildWhere('ItemWithJsonb', {objectTags: {nin: [{code: 'x'}]}})
+        .sql.should.containEql('WHERE NOT (EXISTS');
+      db.connector
+        .buildWhere('ItemWithJsonb', {name: {nin: ['j1', 'j2']}})
+        .toJSON()
+        .should.eql({
+          sql: 'WHERE "name" NOT IN (?,?)',
+          params: ['j1', 'j2'],
+        });
 
       db.connector
         .buildWhere('ItemWithArray', {codes: {inq: []}})
@@ -1237,16 +1414,24 @@ describe('postgresql connector', function() {
       async.series(
         [
           cb => ItemWithJsonb.create({
-            name: 'j1', tags: ['foo'], jsonTags: ['foo'], numericTags: [1, 3],
+            name: 'j1', tags: ['foo'], jsonTags: ['foo'], legacyTags: ['foo'],
+            numericTags: [1, 3],
             booleanTags: [true], objectTags: [{code: 'x'}], meta: {env: 'prod'},
           }, cb),
           cb => ItemWithJsonb.create({
-            name: 'j2', tags: ['bar'], jsonTags: ['bar'], numericTags: [2],
+            name: 'j2', tags: ['bar'], jsonTags: ['bar'], legacyTags: ['bar'],
+            numericTags: [2],
             booleanTags: [false], objectTags: [{code: 'y'}], meta: {env: 'dev'},
           }, cb),
           cb => ItemWithJsonb.create({
-            name: 'j3', tags: ['other'], jsonTags: ['other'], numericTags: [4],
+            name: 'j3', tags: ['other'], jsonTags: ['other'], legacyTags: ['other'],
+            numericTags: [4],
             booleanTags: [false], objectTags: [{code: 'z'}], meta: {env: 'stage'},
+          }, cb),
+          cb => ItemWithJsonb.create({
+            name: 'j4', tags: ['foo'], jsonTags: ['foo'], legacyTags: ['foo'],
+            numericTags: [5], booleanTags: [true],
+            objectTags: [{code: 'x', name: 'Product A'}], meta: {env: 'prod'},
           }, cb),
           cb => ItemWithArray.create({
             name: 'a1',
@@ -1259,6 +1444,9 @@ describe('postgresql connector', function() {
             nums: [2],
             codes: ['200'],
             flags: [false],
+          }, cb),
+          cb => ItemWithArray.create({
+            name: 'a3', nums: null, codes: null, flags: null,
           }, cb),
         ],
         function(err) {
@@ -1273,7 +1461,22 @@ describe('postgresql connector', function() {
                 where: {tags: {inq: ['bar', 'foo']}}, order: 'id ASC',
               }, cb),
               cb => ItemWithJsonb.find({
+                where: {tags: {nin: ['foo']}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
                 where: {jsonTags: {inq: ['bar', 'foo']}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {
+                  legacyTags: {inq: ['["foo"]', '["bar"]']},
+                },
+                order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {
+                  legacyTags: {nin: ['["foo"]']},
+                },
+                order: 'id ASC',
               }, cb),
               cb => ItemWithJsonb.find({
                 where: {numericTags: {inq: [1, 2]}}, order: 'id ASC',
@@ -1286,11 +1489,22 @@ describe('postgresql connector', function() {
                 order: 'id ASC',
               }, cb),
               cb => ItemWithJsonb.find({
+                where: {objectTags: {inq: [{code: 'x', name: 'Product A'}]}},
+                order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
                 where: {meta: {inq: [{env: 'prod'}, {env: 'dev'}]}},
+                order: 'id ASC',
+              }, cb),
+              cb => ItemWithJsonb.find({
+                where: {meta: {nin: [{env: 'prod'}]}},
                 order: 'id ASC',
               }, cb),
               cb => ItemWithArray.find({
                 where: {nums: {inq: [1, 2]}}, order: 'id ASC',
+              }, cb),
+              cb => ItemWithArray.find({
+                where: {nums: {nin: [1]}}, order: 'id ASC',
               }, cb),
               // Keep numeric-looking strings as strings instead of coercing to numbers.
               cb => ItemWithArray.find({
@@ -1306,18 +1520,25 @@ describe('postgresql connector', function() {
             ],
             function(findErr, results) {
               if (findErr) return done(findErr);
-              const [byName, byTags, byJsonTags, byNumericTags, byBooleanTags,
-                byObjectTags, byMeta, byNums, byCodes, byJsonLookingCode, byFlags,
+              const [byName, byTags, withoutFooTags, byJsonTags, byLegacyTags,
+                withoutLegacyFoo, byNumericTags, byBooleanTags, byObjectTags, exactObjectTags,
+                byMeta, withoutMetaProd, byNums, withoutOne, byCodes, byJsonLookingCode, byFlags,
                 emptyRes] = results;
 
               byName.map(r => r.name).should.eql(['j1', 'j2']);
-              byTags.map(r => r.name).should.eql(['j1', 'j2']);
-              byJsonTags.map(r => r.name).should.eql(['j1', 'j2']);
+              byTags.map(r => r.name).should.eql(['j1', 'j2', 'j4']);
+              withoutFooTags.map(r => r.name).should.eql(['j2', 'j3']);
+              byJsonTags.map(r => r.name).should.eql(['j1', 'j2', 'j4']);
+              byLegacyTags.map(r => r.name).should.eql(['j1', 'j2', 'j4']);
+              withoutLegacyFoo.map(r => r.name).should.eql(['j2', 'j3']);
               byNumericTags.map(r => r.name).should.eql(['j1', 'j2']);
-              byBooleanTags.map(r => r.name).should.eql(['j1']);
+              byBooleanTags.map(r => r.name).should.eql(['j1', 'j4']);
               byObjectTags.map(r => r.name).should.eql(['j1', 'j3']);
-              byMeta.map(r => r.name).should.eql(['j1', 'j2']);
+              exactObjectTags.map(r => r.name).should.eql(['j4']);
+              byMeta.map(r => r.name).should.eql(['j1', 'j2', 'j4']);
+              withoutMetaProd.map(r => r.name).should.eql(['j2', 'j3']);
               byNums.map(r => r.name).should.eql(['a1', 'a2']);
+              withoutOne.map(r => r.name).should.eql(['a2', 'a3']);
               byCodes.map(r => r.name).should.eql(['a1', 'a2']);
               byJsonLookingCode.map(r => r.name).should.eql(['a1']);
               byFlags.map(r => r.name).should.eql(['a1']);
@@ -1329,6 +1550,33 @@ describe('postgresql connector', function() {
       );
     });
 
+    it('keeps non-JSON TEXT array properties on legacy IN behavior', function(done) {
+      ItemWithJsonb.create({name: 'plainText', legacyTags: []}, function(err) {
+        if (err) return done(err);
+        const table = db.connector.tableEscaped('ItemWithJsonb');
+        const legacyColumn = db.connector.columnEscaped('ItemWithJsonb', 'legacyTags');
+        const nameColumn = db.connector.columnEscaped('ItemWithJsonb', 'name');
+        db.connector.execute(
+          `UPDATE ${table} SET ${legacyColumn} = $1 WHERE ${nameColumn} = $2`,
+          ['not-json legacy text', 'plainText'],
+          function(updateErr) {
+            if (updateErr) return done(updateErr);
+            ItemWithJsonb.find({
+              where: {
+                name: 'plainText',
+                legacyTags: {inq: ['not-json legacy text']},
+              },
+              fields: {name: true},
+            }, function(findErr, results) {
+              if (findErr) return done(findErr);
+              results.map(item => item.name).should.eql(['plainText']);
+              done();
+            });
+          },
+        );
+      });
+    });
+
     it('works with referencesMany using array keys', function(done) {
       async.series(
         [
@@ -1337,22 +1585,31 @@ describe('postgresql connector', function() {
           cb => ChildRef.create({id: '30', label: 'third'}, cb),
           cb => ParentDoc.create({id: 1, childIds: ['10', '30']}, cb),
           cb => ParentDoc.create({id: 2, childIds: []}, cb),
+          cb => ParentDoc.create({id: 3, childIds: ['20']}, cb),
+          cb => ParentDoc.create({id: 4, childIds: ['10', '20']}, cb),
         ],
         function(err) {
           if (err) return done(err);
 
-          ParentDoc.findById(1, function(pErr, parent) {
-            if (pErr) return done(pErr);
-            parent.children({order: 'id ASC'}, function(cErr, rows) {
-              if (cErr) return done(cErr);
-              rows.map(r => r.label).should.eql(['first', 'third']);
+          ParentDoc.find({
+            where: {childIds: {inq: ['10', '30']}}, order: 'id ASC',
+          }, function(findErr, matchingParents) {
+            if (findErr) return done(findErr);
+            matchingParents.map(parent => parent.id).should.eql([1, 4]);
 
-              ParentDoc.findById(2, function(p2Err, emptyParent) {
-                if (p2Err) return done(p2Err);
-                emptyParent.children(function(c2Err, emptyRows) {
-                  if (c2Err) return done(c2Err);
-                  emptyRows.should.eql([]);
-                  done();
+            ParentDoc.findById(1, function(pErr, parent) {
+              if (pErr) return done(pErr);
+              parent.children({order: 'id ASC'}, function(cErr, rows) {
+                if (cErr) return done(cErr);
+                rows.map(r => r.label).should.eql(['first', 'third']);
+
+                ParentDoc.findById(2, function(p2Err, emptyParent) {
+                  if (p2Err) return done(p2Err);
+                  emptyParent.children(function(c2Err, emptyRows) {
+                    if (c2Err) return done(c2Err);
+                    emptyRows.should.eql([]);
+                    done();
+                  });
                 });
               });
             });
